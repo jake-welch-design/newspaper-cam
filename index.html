@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+    <title>Newspaper Cam</title>
+
+    <link rel="stylesheet" type="text/css" href="style.css" />
+
+    <script src="https://cdn.jsdelivr.net/npm/p5@1.11.13/lib/p5.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/p5@1.11.13/lib/addons/p5.sound.min.js"></script>
+  </head>
+
+  <body>
+    <h1>newspaper cam by <a href="https://jakewel.ch">jake welch</a></h1>
+    <p id="upload-link"><a href="#" id="upload-trigger">upload a photo</a></p>
+    <input
+      type="file"
+      id="photo-upload"
+      accept="image/*"
+      style="display: none"
+    />
+    <div id="lens-selector"></div>
+    <div id="flip-button">🔄</div>
+    <div id="shutter-button"></div>
+    <script src="sketch.js"></script>
+  </body>
+</html>

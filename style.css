@@ -1,0 +1,176 @@
+/* Palette mirrors the sketch: CMYK newspaper inks on cream paper.
+   Keep these in sync with INK / PAPER in sketch.js. */
+:root {
+  --paper: #f1f1f1;
+  --ink-k: #000000;
+  --link: #ff6200;
+  --link-dim: #c88a8a;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  background: var(--paper);
+  overflow: hidden;
+  position: fixed;
+  touch-action: none;
+}
+
+canvas {
+  display: block;
+  image-rendering: pixelated;
+}
+
+h1 {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  color: var(--ink-k);
+  text-align: center;
+  font-family: monospace;
+  font-weight: normal;
+  font-size: 10px;
+  z-index: 999;
+  margin: 0;
+}
+
+a {
+  color: #678ac8;
+}
+
+#upload-link {
+  position: fixed;
+  top: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-family: monospace;
+  font-size: 10px;
+  z-index: 999;
+  margin-top: 20px;
+  white-space: nowrap;
+}
+
+#upload-link a {
+  color: var(--link);
+}
+
+@media (max-width: 600px) {
+  #upload-link {
+    display: none;
+  }
+}
+
+#controls-container {
+  position: fixed;
+  top: 30px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  z-index: 999;
+}
+
+#size-slider {
+  pointer-events: auto;
+}
+
+#resolution-display {
+  color: var(--ink-k);
+  font-family: monospace;
+  font-size: 8px;
+  pointer-events: none;
+}
+
+#shutter-button {
+  position: fixed;
+  bottom: 40px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 80px;
+  height: 80px;
+  background: radial-gradient(circle at center, #d69159 0%, #678ac8 100%);
+  border-radius: 50%;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  z-index: 1000;
+}
+
+#shutter-button:hover {
+  background: radial-gradient(circle at center, #ff7300 0%, #b5c8ea 100%);
+}
+
+#shutter-button:active {
+  transform: translateX(-50%) scale(0.95);
+  background: radial-gradient(circle at center, #b86060 0%, #6e1414 100%);
+}
+
+#flip-button {
+  position: fixed;
+  bottom: 50px;
+  left: calc(50% - 150px);
+  width: 50px;
+  height: 50px;
+  cursor: pointer;
+  display: none;
+  justify-content: center;
+  align-items: center;
+  font-size: 24px;
+  transition: all 0.2s ease;
+  /* box-shadow: 0 0 15px rgba(62, 88, 121, 0.4); */
+  z-index: 1001;
+  pointer-events: auto;
+}
+
+/* #flip-button:hover {
+  background: rgba(62, 88, 121, 0.8);
+  box-shadow: 0 0 25px rgba(62, 88, 121, 0.6);
+} */
+
+#flip-button:active {
+  transform: scale(0.95);
+}
+
+@media (max-width: 600px) {
+  #flip-button {
+    display: flex;
+  }
+}
+
+#lens-selector {
+  position: fixed;
+  bottom: 140px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: none;
+  gap: 12px;
+  z-index: 1001;
+}
+
+.lens-btn {
+  background: none;
+  border: none;
+  color: var(--ink-k);
+  font-family: monospace;
+  font-size: 10px;
+  cursor: pointer;
+  padding: 4px 8px;
+  transition: color 0.2s ease;
+}
+
+.lens-btn:hover {
+  color: var(--link);
+}
+
+.lens-btn.active {
+  color: var(--link);
+}
+
+.lens-btn.disabled {
+  color: var(--link-dim);
+  cursor: default;
+}
