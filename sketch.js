@@ -168,28 +168,7 @@ function setup() {
 
   noSmooth();
 
-  const container = document.querySelector("body");
-  const canvas = document.querySelector("canvas");
-
-  if (window.innerWidth <= 600) {
-    canvas.style.margin = "auto";
-    canvas.style.display = "block";
-    container.style.display = "flex";
-    container.style.flexDirection = "column";
-    container.style.justifyContent = "center";
-    container.style.alignItems = "center";
-    container.style.height = "100vh";
-  } else {
-    canvas.style.margin = "auto";
-    canvas.style.display = "block";
-    container.style.display = "flex";
-    container.style.justifyContent = "center";
-    container.style.alignItems = "center";
-    container.style.height = "100vh";
-    container.style.paddingTop = "100px";
-    container.style.paddingBottom = "100px";
-    container.style.boxSizing = "border-box";
-  }
+  setupViewportCentering();
 
   const hasModelOverride = new URLSearchParams(window.location.search).has(
     "model",
@@ -230,6 +209,42 @@ function setup() {
   });
 
   initHalftoneShader();
+}
+
+function syncViewportCenter() {
+  const mainEl = document.querySelector("main");
+  if (!mainEl) return;
+  const vv = window.visualViewport;
+  const vw = vv ? vv.width : window.innerWidth;
+  const vh = vv ? vv.height : window.innerHeight;
+  const offsetTop = vv ? vv.offsetTop : 0;
+  const offsetLeft = vv ? vv.offsetLeft : 0;
+
+  mainEl.style.position = "fixed";
+  mainEl.style.top = `${offsetTop}px`;
+  mainEl.style.left = `${offsetLeft}px`;
+  mainEl.style.width = `${vw}px`;
+  mainEl.style.height = `${vh}px`;
+  mainEl.style.display = "flex";
+  mainEl.style.justifyContent = "center";
+  mainEl.style.alignItems = "center";
+}
+
+function setupViewportCentering() {
+  const canvas = document.querySelector("canvas");
+  if (canvas) {
+    canvas.style.display = "block";
+    canvas.style.margin = "0";
+  }
+  syncViewportCenter();
+  window.addEventListener("resize", syncViewportCenter);
+  window.addEventListener("orientationchange", () => {
+    setTimeout(syncViewportCenter, 100);
+  });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", syncViewportCenter);
+    window.visualViewport.addEventListener("scroll", syncViewportCenter);
+  }
 }
 
 function sourceReady() {
