@@ -17,6 +17,8 @@ body {
   overflow: hidden;
   position: fixed;
   touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 canvas {
@@ -148,8 +150,14 @@ a {
   left: 50%;
   transform: translateX(-50%);
   display: none;
-  gap: 12px;
+  align-items: center;
+  white-space: nowrap;
+  gap: 4px;
   z-index: 1001;
+  background: rgba(241, 241, 241, 0.6);
+  border-radius: 20px;
+  padding: 4px 8px;
+  backdrop-filter: blur(4px);
 }
 
 .lens-btn {
@@ -160,6 +168,9 @@ a {
   font-size: 10px;
   cursor: pointer;
   padding: 4px 8px;
+  min-width: 26px;
+  text-align: center;
+  -webkit-tap-highlight-color: transparent;
   transition: color 0.2s ease;
 }
 

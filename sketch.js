@@ -11,10 +11,10 @@ const GPU_SCALE = 3;
 const FINENESS = 2;
 
 const HALFTONE = {
-  spacing: 5, 
+  spacing: 5,
   kSpacing: 4,
-  dotScale: 0.6, 
-  softness: 0.8, 
+  dotScale: 0.6,
+  softness: 0.8,
   angles: { c: 15, m: 75, y: 0, k: 45 },
   desaturate: 0.16,
   fade: 0.2,
@@ -36,6 +36,7 @@ const FRAG_SRC = `
   uniform vec2  uResolution;   // physical framebuffer size (canvas × GPU_SCALE)
   uniform vec2  uSourceSize;   // source width × height for cover-crop
   uniform float uFlipX;        // 1.0 = mirror horizontally (front camera)
+  uniform float uZoom;         // optical sensor-crop zoom (1.0, 2.0, etc.)
   uniform float uSpacing;      // CMY dot pitch in framebuffer px
   uniform float uKSpacing;     // K dot pitch in framebuffer px
   uniform float uDotScale;
@@ -60,13 +61,13 @@ const FRAG_SRC = `
     if (uFlipX > 0.5) uv.x = 1.0 - uv.x;
     float outAsp = uResolution.x / uResolution.y;
     float srcAsp = uSourceSize.x  / uSourceSize.y;
-    // Cover-crop: source wider than output -> sample center slice of WIDTH;
-    // source taller -> sample center slice of HEIGHT. The scale is <1 (crop in).
     if (srcAsp > outAsp) {
       uv.x = (uv.x - 0.5) * (outAsp / srcAsp) + 0.5;
     } else {
       uv.y = (uv.y - 0.5) * (srcAsp / outAsp) + 0.5;
     }
+    float zoom = max(uZoom, 1.0);
+    uv = (uv - 0.5) / zoom + 0.5;
     return clamp(uv, vec2(0.0), vec2(1.0));
   }
 
@@ -74,22 +75,15 @@ const FRAG_SRC = `
     return texture2D(uSource, coverUV(clamp(outPx, vec2(0.0), uResolution))).rgb;
   }
 
-  // Anti-aliased halftone coverage for one CMYK channel. chMask is (1,0,0,0)
-  // for C, (0,1,0,0) for M, etc. — used to select the channel via dot product.
-  // Coverage is the MAX (union) over the 3×3 neighbourhood of dot centres so
-  // that overlapping dots in shadows merge/bleed without darkening midtones.
   float halftone(vec2 px, float angle, float spacing, vec4 chMask) {
     float co = cos(angle), si = sin(angle);
-    // Rotate pixel into screen-angle grid space.
     vec2 gp = vec2(px.x*co + px.y*si, -px.x*si + px.y*co);
     vec2 cell = floor(gp / spacing + 0.5);
     float maxCov = 0.0;
     for (int dj = -1; dj <= 1; dj++) {
       for (int di = -1; di <= 1; di++) {
-        // Neighbour cell centre in grid space, unrotated back to output space.
         vec2 gc   = (cell + vec2(float(di), float(dj))) * spacing;
         vec2 imgP = vec2(gc.x*co - gc.y*si, gc.x*si + gc.y*co);
-        // Sample the source at this dot's grid centre, convert to CMYK.
         vec3 src = sampleAt(imgP);
         float k  = 1.0 - max(max(src.r, src.g), src.b);
         float ik = max(1.0 - k, 0.001);
@@ -99,14 +93,13 @@ const FRAG_SRC = `
           (1.0 - src.b - k) / ik,
           k
         ), 0.0, 1.0);
-        // Dot radius: area ∝ ink so tone is preserved (radius ∝ sqrt(ink)).
         float inkVal = dot(cmyk, chMask);
         float R = sqrt(inkVal) * spacing * uDotScale;
         float d = length(gp - gc);
         float e = uSoftness;
         if (d < R + e) {
           float u = clamp((R + e - d) / (2.0 * e + 0.001), 0.0, 1.0);
-          maxCov = max(maxCov, u * u * (3.0 - 2.0 * u)); // smoothstep
+          maxCov = max(maxCov, u * u * (3.0 - 2.0 * u));
         }
       }
     }
@@ -114,8 +107,6 @@ const FRAG_SRC = `
   }
 
   void main() {
-    // Flip Y so px.y=0 is at the TOP, matching the texture's y=0=top convention
-    // (p5.js uploads video/images with UNPACK_FLIP_Y_WEBGL, so uv.y=0 = top).
     vec2 px = vec2(gl_FragCoord.x, uResolution.y - gl_FragCoord.y);
 
     float cC = halftone(px, uAngleC, uSpacing,  vec4(1,0,0,0));
@@ -123,7 +114,6 @@ const FRAG_SRC = `
     float cY = halftone(px, uAngleY, uSpacing,  vec4(0,0,1,0));
     float cK = halftone(px, uAngleK, uKSpacing, vec4(0,0,0,1));
 
-    // Subtractive ink-on-paper compositing: each ink absorbs its complement.
     vec3 col = uPaper;
     col *= 1.0 - cC * (1.0 - uInkC);
     col *= 1.0 - cM * (1.0 - uInkM);
@@ -140,21 +130,35 @@ const FRAG_SRC = `
 
 // ─── Globals ───────────────────────────────────────────────────────────────
 
-let video;
+let video = null;
 let showDithered = true;
 let flashAlpha = 0;
 let htGraphics = null;
 let htShader = null;
 let photoSource = null;
 let cameraFacingMode = "environment";
-let availableCameras = [];
-let currentCameraIndex = 0;
+let detectedModel = "Unknown";
+let physicalCameras = {
+  ultraWide: null,
+  wide: null,
+  telephoto: null,
+  front: null,
+};
+let lensOptions = [];
+let activeLensId = "1";
+let currentDeviceId = null;
+let targetShaderZoom = 1.0;
+let displayShaderZoom = 1.0;
+let cameraSwitchToken = 0;
 let isMobile = false;
 let photoMode = false;
 
 function setup() {
-  isMobile = window.innerWidth <= 600;
-  if (isMobile) {
+  isMobile =
+    window.innerWidth <= 600 ||
+    /iPhone|Android|iPod/i.test(navigator.userAgent || "");
+
+  if (window.innerWidth <= 600) {
     const canvasWidth = window.innerWidth;
     const canvasHeight = (canvasWidth / 600) * 800;
     createCanvas(canvasWidth, canvasHeight);
@@ -167,7 +171,7 @@ function setup() {
   const container = document.querySelector("body");
   const canvas = document.querySelector("canvas");
 
-  if (isMobile) {
+  if (window.innerWidth <= 600) {
     canvas.style.margin = "auto";
     canvas.style.display = "block";
     container.style.display = "flex";
@@ -187,11 +191,13 @@ function setup() {
     container.style.boxSizing = "border-box";
   }
 
-  if (isMobile) {
+  const hasModelOverride = new URLSearchParams(window.location.search).has(
+    "model",
+  );
+  if (isMobile || hasModelOverride) {
     initializeCamerasWithEnumeration();
   } else {
-    video = createCapture(VIDEO);
-    video.hide();
+    startDesktopCamera();
   }
 
   const shutterButton = document.getElementById("shutter-button");
@@ -200,12 +206,16 @@ function setup() {
   const flipButton = document.getElementById("flip-button");
   flipButton.addEventListener("click", flipCamera);
 
-  if (!isMobile) {
-    document.getElementById("upload-trigger").addEventListener("click", (e) => {
+  const uploadTrigger = document.getElementById("upload-trigger");
+  if (uploadTrigger) {
+    uploadTrigger.addEventListener("click", (e) => {
       e.preventDefault();
       document.getElementById("photo-upload").click();
     });
-    document.getElementById("photo-upload").addEventListener("change", (e) => {
+  }
+  const photoUpload = document.getElementById("photo-upload");
+  if (photoUpload) {
+    photoUpload.addEventListener("change", (e) => {
       processPhotoFile(e.target.files[0]);
       e.target.value = "";
     });
@@ -214,18 +224,33 @@ function setup() {
   window.addEventListener("dragover", (e) => e.preventDefault());
   window.addEventListener("drop", (e) => {
     e.preventDefault();
-    processPhotoFile(e.dataTransfer.files[0]);
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+      processPhotoFile(e.dataTransfer.files[0]);
+    }
   });
 
   initHalftoneShader();
 }
 
-async function captureImage() {
-  flashAlpha = 255;
+function sourceReady() {
+  if (photoMode) return !!(photoSource && photoSource.width > 0);
+  return !!(
+    video &&
+    video.elt &&
+    video.elt.readyState >= 2 &&
+    video.elt.videoWidth > 0
+  );
+}
 
-  if (video && video.elt) {
+async function captureImage() {
+  if (!sourceReady()) return;
+
+  if (video && video.elt && !photoMode) {
     video.elt.pause();
   }
+
+  // Render clean frame without paper flash before encoding
+  renderFrame(0);
 
   const now = new Date();
   const year = now.getFullYear();
@@ -234,122 +259,536 @@ async function captureImage() {
   const hours = String(now.getHours()).padStart(2, "0");
   const minutes = String(now.getMinutes()).padStart(2, "0");
   const seconds = String(now.getSeconds()).padStart(2, "0");
-  const filename = `${year}-${month}-${day}_img${hours}${minutes}${seconds}.png`;
+  const base = `${year}-${month}-${day}_img${hours}${minutes}${seconds}`;
+
+  // Capture raw frame from the paused video/photo element into an offscreen canvas (respecting sensor crop zoom).
+  function rawBlob() {
+    const src = photoMode ? (photoSource?.elt ?? photoSource) : video?.elt;
+    if (!src) return Promise.resolve(null);
+    const fullW = src.videoWidth || src.naturalWidth || src.width;
+    const fullH = src.videoHeight || src.naturalHeight || src.height;
+    const zoom = photoMode ? 1.0 : Math.max(displayShaderZoom, 1.0);
+    const cropW = Math.round(fullW / zoom);
+    const cropH = Math.round(fullH / zoom);
+    const sx = Math.round((fullW - cropW) * 0.5);
+    const sy = Math.round((fullH - cropH) * 0.5);
+
+    const oc = document.createElement("canvas");
+    oc.width = cropW;
+    oc.height = cropH;
+    const ctx = oc.getContext("2d");
+    if (!photoMode && cameraFacingMode === "user") {
+      ctx.translate(oc.width, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(src, sx, sy, cropW, cropH, 0, 0, cropW, cropH);
+    return new Promise((resolve) => oc.toBlob(resolve, "image/png"));
+  }
+
+  const filteredCanvas = document.querySelector("canvas");
+  const filteredBlob = await new Promise((resolve) =>
+    filteredCanvas.toBlob(resolve, "image/png"),
+  );
+  const rawBlobData = await rawBlob();
+
+  flashAlpha = 255;
 
   if (isMobile && navigator.canShare) {
     try {
-      const canvas = document.querySelector("canvas");
-      const blob = await new Promise((resolve) =>
-        canvas.toBlob(resolve, "image/png"),
-      );
-      const file = new File([blob], filename, { type: "image/png" });
-
-      if (navigator.canShare({ files: [file] })) {
-        await navigator.share({
-          files: [file],
-          title: "Newspaper Cam Photo",
-        });
-        if (video && video.elt) video.elt.play();
+      const files = [
+        new File([filteredBlob], `${base}_halftone.png`, { type: "image/png" }),
+      ];
+      if (rawBlobData) {
+        files.push(
+          new File([rawBlobData], `${base}_raw.png`, { type: "image/png" }),
+        );
+      }
+      if (navigator.canShare({ files })) {
+        await navigator.share({ files, title: "Newspaper Cam Photo" });
+        if (video && video.elt && !photoMode) video.elt.play();
         return;
       }
     } catch (err) {
       if (err.name !== "AbortError") {
         console.log("Share failed, falling back to download:", err);
+      } else {
+        if (video && video.elt && !photoMode) video.elt.play();
+        return;
       }
     }
-    if (video && video.elt) video.elt.play();
+    if (video && video.elt && !photoMode) video.elt.play();
   }
 
-  saveCanvas(filename.replace(".png", ""), "png");
-  if (video && video.elt) video.elt.play();
+  function download(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  download(filteredBlob, `${base}_halftone.png`);
+  if (rawBlobData) download(rawBlobData, `${base}_raw.png`);
+  if (video && video.elt && !photoMode) video.elt.play();
+}
+
+function startDesktopCamera() {
+  stopCurrentVideo();
+  video = createCapture({
+    audio: false,
+    video: {
+      width: { ideal: 2560 },
+      height: { ideal: 1920 },
+    },
+  });
+  video.hide();
+}
+
+function stopCurrentVideo() {
+  if (!video) return;
+  try {
+    if (video.elt && video.elt.srcObject) {
+      video.elt.srcObject.getTracks().forEach((track) => track.stop());
+      video.elt.srcObject = null;
+    }
+    if (
+      htGraphics &&
+      htGraphics._renderer &&
+      htGraphics._renderer.textures &&
+      video.elt
+    ) {
+      const tex = htGraphics._renderer.textures.get(video.elt);
+      if (tex && typeof tex.remove === "function") tex.remove();
+      htGraphics._renderer.textures.delete(video.elt);
+    }
+    video.remove();
+  } catch (e) {
+    console.warn("Cleanup warning:", e);
+  }
+  video = null;
+}
+
+function classifyCameras(videoDevices) {
+  const getCaps = (d) =>
+    typeof d.getCapabilities === "function" ? d.getCapabilities() : null;
+
+  const isFront = (d) => {
+    const label = (d.label || "").toLowerCase();
+    const caps = getCaps(d);
+    const facing = caps && Array.isArray(caps.facingMode) ? caps.facingMode : [];
+    if (facing.includes("user")) return true;
+    return /\b(front|facetime|truedepth|center stage|selfie|user)\b/.test(label);
+  };
+
+  const isVirtualMulti = (d) => {
+    const label = (d.label || "").toLowerCase();
+    return /\b(dual|triple|virtual|desk view|continuity)\b/.test(label);
+  };
+
+  const frontCandidates = videoDevices.filter(isFront);
+  const front =
+    frontCandidates.find((d) => !/desk view/i.test(d.label || "")) ||
+    frontCandidates[0] ||
+    null;
+
+  let rearPool = videoDevices.filter((d) => !isFront(d) && !isVirtualMulti(d));
+  if (rearPool.length === 0) {
+    rearPool = videoDevices.filter((d) => !isFront(d));
+  }
+
+  const ultraWide =
+    rearPool.find((d) =>
+      /ultra[\s-]?wide|0\.5x|13\s?mm/i.test(d.label || ""),
+    ) || null;
+
+  const telephoto =
+    rearPool.find((d) =>
+      /telephoto|\btele\b|tetraprism|periscope|\b([3458])x\b|(77|100|120|200)\s?mm/i.test(
+        d.label || "",
+      ),
+    ) || null;
+
+  const wide =
+    rearPool.find(
+      (d) =>
+        d !== ultraWide &&
+        d !== telephoto &&
+        /^(back camera|back wide camera|back fusion camera|rear camera)$/i.test(
+          (d.label || "").trim(),
+        ),
+    ) ||
+    rearPool.find(
+      (d) =>
+        d !== ultraWide &&
+        d !== telephoto &&
+        /\b(back|rear|wide|main|fusion|environment)\b/i.test(d.label || ""),
+    ) ||
+    rearPool.find((d) => d !== ultraWide && d !== telephoto) ||
+    videoDevices.find((d) => !isFront(d)) ||
+    null;
+
+  return { ultraWide, wide, telephoto, front };
+}
+
+function detectPhoneProfile(cams) {
+  const params = new URLSearchParams(window.location.search);
+  const override = (params.get("model") || "").toLowerCase();
+
+  const sw = Math.round(Math.min(window.screen.width, window.screen.height));
+  const sh = Math.round(Math.max(window.screen.width, window.screen.height));
+  const ua = navigator.userAgent || "";
+  const isIPhone =
+    /iPhone/i.test(ua) ||
+    (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1 && sw <= 460);
+
+  const { ultraWide, wide, telephoto } = cams;
+
+  if (override.includes("18pro") || override.includes("17pro")) {
+    const fallbackCam = wide || ultraWide || telephoto;
+    return {
+      model: "iPhone 18 Pro",
+      lenses: [
+        { id: "0.5", label: "0.5", camera: ultraWide || fallbackCam, zoom: 1.0 },
+        { id: "1", label: "1", camera: wide || fallbackCam, zoom: 1.0 },
+        { id: "2", label: "2", camera: wide || fallbackCam, zoom: 2.0 },
+        { id: "4", label: "4", camera: telephoto || fallbackCam, zoom: 1.0 },
+        { id: "8", label: "8", camera: telephoto || fallbackCam, zoom: 2.0 },
+      ],
+    };
+  }
+  if (override.includes("16pro") || override.includes("15promax")) {
+    const fallbackCam = wide || ultraWide || telephoto;
+    return {
+      model: "iPhone 16 Pro",
+      lenses: [
+        { id: "0.5", label: "0.5", camera: ultraWide || fallbackCam, zoom: 1.0 },
+        { id: "1", label: "1", camera: wide || fallbackCam, zoom: 1.0 },
+        { id: "2", label: "2", camera: wide || fallbackCam, zoom: 2.0 },
+        { id: "5", label: "5", camera: telephoto || fallbackCam, zoom: 1.0 },
+      ],
+    };
+  }
+  if (override.includes("15pro") || override.includes("14pro")) {
+    const fallbackCam = wide || ultraWide || telephoto;
+    return {
+      model: "iPhone 15 Pro",
+      lenses: [
+        { id: "0.5", label: "0.5", camera: ultraWide || fallbackCam, zoom: 1.0 },
+        { id: "1", label: "1", camera: wide || fallbackCam, zoom: 1.0 },
+        { id: "2", label: "2", camera: wide || fallbackCam, zoom: 2.0 },
+        { id: "3", label: "3", camera: telephoto || fallbackCam, zoom: 1.0 },
+      ],
+    };
+  }
+
+  if (telephoto) {
+    const teleLabel = (telephoto.label || "").toLowerCase();
+
+    if (/\b5x\b|120\s?mm/.test(teleLabel)) {
+      return {
+        model: "iPhone 16 Pro / 15 Pro Max",
+        lenses: [
+          { id: "0.5", label: "0.5", camera: ultraWide, zoom: 1.0 },
+          { id: "1", label: "1", camera: wide, zoom: 1.0 },
+          { id: "2", label: "2", camera: wide, zoom: 2.0 },
+          { id: "5", label: "5", camera: telephoto, zoom: 1.0 },
+        ],
+      };
+    }
+
+    if (/\b3x\b|77\s?mm/.test(teleLabel)) {
+      return {
+        model: "iPhone 15 Pro / 14 Pro",
+        lenses: [
+          { id: "0.5", label: "0.5", camera: ultraWide, zoom: 1.0 },
+          { id: "1", label: "1", camera: wide, zoom: 1.0 },
+          { id: "2", label: "2", camera: wide, zoom: 2.0 },
+          { id: "3", label: "3", camera: telephoto, zoom: 1.0 },
+        ],
+      };
+    }
+
+    if (
+      (sw === 402 && sh === 874) ||
+      (sw === 440 && sh === 956) ||
+      /\b4x\b|100\s?mm/.test(teleLabel)
+    ) {
+      const isMax = sw === 440 && sh === 956;
+      return {
+        model: isMax ? "iPhone 18 Pro Max" : "iPhone 18 Pro",
+        lenses: [
+          { id: "0.5", label: "0.5", camera: ultraWide, zoom: 1.0 },
+          { id: "1", label: "1", camera: wide, zoom: 1.0 },
+          { id: "2", label: "2", camera: wide, zoom: 2.0 },
+          { id: "4", label: "4", camera: telephoto, zoom: 1.0 },
+          { id: "8", label: "8", camera: telephoto, zoom: 2.0 },
+        ],
+      };
+    }
+
+    if (sw === 430 && sh === 932) {
+      return {
+        model: "iPhone 15 Pro Max",
+        lenses: [
+          { id: "0.5", label: "0.5", camera: ultraWide, zoom: 1.0 },
+          { id: "1", label: "1", camera: wide, zoom: 1.0 },
+          { id: "2", label: "2", camera: wide, zoom: 2.0 },
+          { id: "5", label: "5", camera: telephoto, zoom: 1.0 },
+        ],
+      };
+    }
+
+    if (sw === 393 && sh === 852) {
+      return {
+        model: "iPhone 15 Pro",
+        lenses: [
+          { id: "0.5", label: "0.5", camera: ultraWide, zoom: 1.0 },
+          { id: "1", label: "1", camera: wide, zoom: 1.0 },
+          { id: "2", label: "2", camera: wide, zoom: 2.0 },
+          { id: "3", label: "3", camera: telephoto, zoom: 1.0 },
+        ],
+      };
+    }
+
+    if ((sw === 390 && sh === 844) || (sw === 428 && sh === 926)) {
+      return {
+        model: "iPhone 13 Pro",
+        lenses: [
+          { id: "0.5", label: "0.5", camera: ultraWide, zoom: 1.0 },
+          { id: "1", label: "1", camera: wide, zoom: 1.0 },
+          { id: "3", label: "3", camera: telephoto, zoom: 1.0 },
+        ],
+      };
+    }
+
+    return {
+      model: isIPhone ? "iPhone 18 Pro" : "Pro Multi-Camera",
+      lenses: isIPhone
+        ? [
+            { id: "0.5", label: "0.5", camera: ultraWide, zoom: 1.0 },
+            { id: "1", label: "1", camera: wide, zoom: 1.0 },
+            { id: "2", label: "2", camera: wide, zoom: 2.0 },
+            { id: "4", label: "4", camera: telephoto, zoom: 1.0 },
+            { id: "8", label: "8", camera: telephoto, zoom: 2.0 },
+          ]
+        : [
+            { id: "0.5", label: "0.5", camera: ultraWide, zoom: 1.0 },
+            { id: "1", label: "1", camera: wide, zoom: 1.0 },
+            { id: "2", label: "2", camera: wide, zoom: 2.0 },
+            { id: "4", label: "4", camera: telephoto, zoom: 1.0 },
+          ],
+    };
+  }
+
+  if (ultraWide && wide) {
+    return {
+      model: isIPhone ? "iPhone (Dual Fusion)" : "Dual Camera",
+      lenses: [
+        { id: "0.5", label: "0.5", camera: ultraWide, zoom: 1.0 },
+        { id: "1", label: "1", camera: wide, zoom: 1.0 },
+        { id: "2", label: "2", camera: wide, zoom: 2.0 },
+      ],
+    };
+  }
+
+  if (wide) {
+    return {
+      model: "Single Camera",
+      lenses: [
+        { id: "1", label: "1", camera: wide, zoom: 1.0 },
+        { id: "2", label: "2", camera: wide, zoom: 2.0 },
+      ],
+    };
+  }
+
+  return { model: "Generic", lenses: [] };
 }
 
 async function initializeCamerasWithEnumeration() {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-    stream.getTracks().forEach((track) => track.stop());
+    const probeStream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: "environment" },
+    });
+    probeStream.getTracks().forEach((track) => track.stop());
 
     const devices = await navigator.mediaDevices.enumerateDevices();
-    const videoDevices = devices.filter(
-      (device) => device.kind === "videoinput",
-    );
+    const videoDevices = devices.filter((d) => d.kind === "videoinput");
 
-    const findCamera = (keywords) => {
-      return videoDevices.find((d) => {
-        const label = d.label.toLowerCase();
-        return keywords.some((k) => label.includes(k));
-      });
-    };
+    physicalCameras = classifyCameras(videoDevices);
+    const profile = detectPhoneProfile(physicalCameras);
+    detectedModel = profile.model;
+    lensOptions = profile.lenses;
 
-    const ultraWideCamera = findCamera(["ultra wide", "ultra-wide", "0.5x"]);
-    const wideCamera =
-      findCamera(["back camera"]) ||
-      videoDevices.find((d) => {
-        const label = d.label.toLowerCase();
-        return (
-          label.includes("wide") &&
-          !label.includes("ultra") &&
-          label.includes("back")
-        );
-      });
-    const telephotoCamera = findCamera(["telephoto", "3x"]);
-    const frontCamera = findCamera(["front", "facetime", "user"]);
-
-    window.ultraWideCamera = ultraWideCamera;
-    window.wideCamera = wideCamera;
-    window.telephotoCamera = telephotoCamera;
-    window.frontCamera = frontCamera;
-
-    if (cameraFacingMode === "user") {
-      availableCameras = frontCamera ? [frontCamera] : [];
-    } else {
-      availableCameras = [ultraWideCamera, wideCamera, telephotoCamera].filter(
-        Boolean,
-      );
-    }
-
-    if (availableCameras.length === 0) {
-      availableCameras = videoDevices;
-    }
+    console.log(`[Newspaper Cam] Detected ${detectedModel}`, {
+      lenses: lensOptions.map((l) => l.label),
+      cameras: videoDevices.map((d) => d.label),
+    });
 
     buildLensSelector();
 
-    if (availableCameras.length > 0) {
-      const wideIndex = availableCameras.findIndex(
-        (c) => c.deviceId === window.wideCamera?.deviceId,
-      );
-      switchToCamera(wideIndex !== -1 ? wideIndex : 0);
+    const defaultLens =
+      lensOptions.find((l) => l.id === "1" && l.camera) ||
+      lensOptions.find((l) => l.camera);
+
+    if (defaultLens) {
+      await selectLens(defaultLens.id);
     } else {
-      video = createCapture({
-        audio: false,
-        video: { facingMode: cameraFacingMode },
-      });
-      video.hide();
+      await openCameraStream(null, cameraFacingMode);
     }
   } catch (err) {
     console.error("Error enumerating cameras:", err);
-    video = createCapture({
-      audio: false,
-      video: { facingMode: cameraFacingMode },
-    });
-    video.hide();
+    await openCameraStream(null, cameraFacingMode);
+  }
+}
+
+async function applyTrackOrShaderZoom(desiredZoom) {
+  if (video && video.elt && video.elt.srcObject) {
+    const track = video.elt.srcObject.getVideoTracks()[0];
+    if (track && typeof track.getCapabilities === "function") {
+      try {
+        const caps = track.getCapabilities();
+        if (
+          caps &&
+          caps.zoom &&
+          typeof caps.zoom.max === "number" &&
+          caps.zoom.max >= desiredZoom
+        ) {
+          const clampedZoom = Math.max(
+            caps.zoom.min || 1,
+            Math.min(desiredZoom, caps.zoom.max),
+          );
+          await track.applyConstraints({ advanced: [{ zoom: clampedZoom }] });
+          targetShaderZoom = 1.0;
+          displayShaderZoom = 1.0;
+          return;
+        }
+      } catch (e) {
+        // Fallback to shader sensor crop on iOS WebKit
+      }
+    }
+  }
+  targetShaderZoom = desiredZoom;
+}
+
+async function openCameraStream(deviceId, fallbackFacing) {
+  const token = ++cameraSwitchToken;
+  stopCurrentVideo();
+
+  const baseRes = {
+    width: { ideal: 2560 },
+    height: { ideal: 1920 },
+  };
+
+  let stream = null;
+  if (deviceId) {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          deviceId: { exact: deviceId },
+          ...baseRes,
+        },
+      });
+    } catch (err) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { deviceId: { exact: deviceId } },
+        });
+      } catch (err2) {
+        console.warn("Exact deviceId failed, falling back to facingMode:", err2);
+      }
+    }
+  }
+
+  if (!stream) {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          facingMode: fallbackFacing || "environment",
+          ...baseRes,
+        },
+      });
+    } catch (err) {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: true,
+      });
+    }
+  }
+
+  if (token !== cameraSwitchToken) {
+    stream.getTracks().forEach((t) => t.stop());
+    return;
+  }
+
+  currentDeviceId = deviceId;
+
+  const domVid = document.createElement("video");
+  domVid.setAttribute("playsinline", "");
+  domVid.setAttribute("webkit-playsinline", "");
+  domVid.muted = true;
+  domVid.autoplay = true;
+  domVid.style.display = "none";
+  document.body.appendChild(domVid);
+
+  const vid = new p5.MediaElement(domVid, window);
+  vid.loadedmetadata = false;
+
+  domVid.addEventListener("loadedmetadata", () => {
+    vid.width = domVid.width = domVid.videoWidth;
+    vid.height = domVid.height = domVid.videoHeight;
+    vid.loadedmetadata = true;
+    domVid.play().catch(() => {});
+  });
+
+  domVid.srcObject = stream;
+  domVid.play().catch(() => {});
+  video = vid;
+}
+
+async function selectLens(lensId) {
+  const lens = lensOptions.find((l) => l.id === lensId);
+  if (!lens || !lens.camera) return;
+
+  if (photoMode) {
+    photoMode = false;
+    photoSource = null;
+  }
+
+  activeLensId = lens.id;
+  buildLensSelector();
+
+  const samePhysicalSensor =
+    video &&
+    video.elt &&
+    video.elt.srcObject &&
+    currentDeviceId === lens.camera.deviceId;
+
+  if (samePhysicalSensor) {
+    await applyTrackOrShaderZoom(lens.zoom);
+  } else {
+    targetShaderZoom = lens.zoom;
+    displayShaderZoom = lens.zoom;
+    await openCameraStream(lens.camera.deviceId, "environment");
+    if (lens.zoom > 1.0) {
+      await applyTrackOrShaderZoom(lens.zoom);
+    }
   }
 }
 
 function buildLensSelector() {
   const container = document.getElementById("lens-selector");
+  if (!container) return;
   container.innerHTML = "";
 
   if (cameraFacingMode !== "environment") {
     container.style.display = "none";
     return;
   }
-
-  const lensOptions = [
-    { label: "0.5", camera: window.ultraWideCamera },
-    { label: "1", camera: window.wideCamera },
-    { label: "3", camera: window.telephotoCamera },
-  ];
 
   const availableLenses = lensOptions.filter((l) => l.camera);
   if (availableLenses.length <= 1) {
@@ -363,11 +802,7 @@ function buildLensSelector() {
     const btn = document.createElement("button");
     btn.className = "lens-btn";
 
-    if (
-      lens.camera &&
-      availableCameras[currentCameraIndex] &&
-      lens.camera.deviceId === availableCameras[currentCameraIndex].deviceId
-    ) {
+    if (lens.id === activeLensId && lens.camera) {
       btn.classList.add("active");
     }
 
@@ -375,84 +810,63 @@ function buildLensSelector() {
       btn.classList.add("disabled");
     }
 
-    btn.textContent = lens.label;
+    btn.textContent =
+      lens.id === activeLensId && lens.camera ? `${lens.label}×` : lens.label;
 
     if (lens.camera) {
-      btn.addEventListener("click", () =>
-        switchToCameraByDeviceId(lens.camera.deviceId),
-      );
+      btn.addEventListener("click", () => {
+        selectLens(lens.id);
+      });
     }
 
     container.appendChild(btn);
   });
 }
 
-function switchToCameraByDeviceId(deviceId) {
-  const index = availableCameras.findIndex((c) => c.deviceId === deviceId);
-  if (index !== -1) switchToCamera(index);
-}
-
-function switchToCamera(index) {
-  if (index < 0 || index >= availableCameras.length) return;
-
-  currentCameraIndex = index;
-  const camera = availableCameras[index];
-
-  if (video && video.elt && video.elt.srcObject) {
-    video.elt.srcObject.getTracks().forEach((track) => track.stop());
-    video.remove();
+async function flipCamera() {
+  if (photoMode) {
+    photoMode = false;
+    photoSource = null;
   }
 
-  video = createCapture({
-    audio: false,
-    video: { deviceId: { exact: camera.deviceId } },
-  });
-  video.hide();
-
-  buildLensSelector();
-}
-
-function flipCamera() {
   if (cameraFacingMode === "user") {
     cameraFacingMode = "environment";
-    availableCameras = [
-      window.ultraWideCamera,
-      window.wideCamera,
-      window.telephotoCamera,
-    ].filter(Boolean);
+    buildLensSelector();
+
+    const restoreLens =
+      lensOptions.find((l) => l.id === activeLensId && l.camera) ||
+      lensOptions.find((l) => l.id === "1" && l.camera) ||
+      lensOptions.find((l) => l.camera);
+
+    if (restoreLens) {
+      currentDeviceId = null;
+      await selectLens(restoreLens.id);
+    } else {
+      targetShaderZoom = 1.0;
+      displayShaderZoom = 1.0;
+      await openCameraStream(null, "environment");
+    }
   } else {
     cameraFacingMode = "user";
-    availableCameras = window.frontCamera ? [window.frontCamera] : [];
-  }
+    currentDeviceId = null;
+    targetShaderZoom = 1.0;
+    displayShaderZoom = 1.0;
+    buildLensSelector();
 
-  if (video && video.elt && video.elt.srcObject) {
-    video.elt.srcObject.getTracks().forEach((track) => track.stop());
-  }
-  video.remove();
-
-  buildLensSelector();
-
-  if (availableCameras.length > 0) {
-    if (cameraFacingMode === "environment") {
-      const wideIndex = availableCameras.findIndex(
-        (c) => c.deviceId === window.wideCamera?.deviceId,
-      );
-      currentCameraIndex = wideIndex !== -1 ? wideIndex : 0;
-    } else {
-      currentCameraIndex = 0;
-    }
-    switchToCamera(currentCameraIndex);
-  } else {
-    video = createCapture({
-      audio: false,
-      video: { facingMode: { exact: cameraFacingMode } },
-    });
-    video.hide();
+    const frontId = physicalCameras.front
+      ? physicalCameras.front.deviceId
+      : null;
+    await openCameraStream(frontId, "user");
   }
 }
 
-function draw() {
+function renderFrame(currentFlashAlpha) {
   background(PAPER[0], PAPER[1], PAPER[2]);
+
+  displayShaderZoom += (targetShaderZoom - displayShaderZoom) * 0.38;
+  if (Math.abs(targetShaderZoom - displayShaderZoom) < 0.004) {
+    displayShaderZoom = targetShaderZoom;
+  }
 
   if (photoMode && photoSource) {
     image(
@@ -461,29 +875,36 @@ function draw() {
         photoSource.width,
         photoSource.height,
         false,
+        1.0,
       ),
       0,
       0,
       width,
       height,
     );
-    if (flashAlpha > 0) {
+    if (currentFlashAlpha > 0) {
       noStroke();
-      fill(PAPER[0], PAPER[1], PAPER[2], flashAlpha);
+      fill(PAPER[0], PAPER[1], PAPER[2], currentFlashAlpha);
       rect(0, 0, width, height);
-      flashAlpha *= 0.5;
     }
     return;
   }
 
-  if (!video || !video.elt || video.elt.readyState !== 4) return;
+  if (!sourceReady()) return;
 
   const vw = video.elt.videoWidth || video.elt.width;
   const vh = video.elt.videoHeight || video.elt.height;
+  const activeZoom = Math.max(displayShaderZoom, 1.0);
 
   if (showDithered) {
     image(
-      renderGPUHalftone(video, vw, vh, cameraFacingMode === "user"),
+      renderGPUHalftone(
+        video,
+        vw,
+        vh,
+        cameraFacingMode === "user",
+        activeZoom,
+      ),
       0,
       0,
       width,
@@ -493,16 +914,17 @@ function draw() {
     const ca = width / height;
     const va = vw / vh;
     let dW = width,
-      dH = height,
-      dX = 0,
-      dY = 0;
+      dH = height;
     if (va > ca) {
       dW = height * va;
-      dX = -(dW - width) / 2;
     } else {
       dH = width / va;
-      dY = -(dH - height) / 2;
     }
+    dW *= activeZoom;
+    dH *= activeZoom;
+    const dX = -(dW - width) / 2;
+    const dY = -(dH - height) / 2;
+
     if (cameraFacingMode === "user") {
       push();
       translate(width, 0);
@@ -514,11 +936,19 @@ function draw() {
     }
   }
 
-  if (flashAlpha > 0) {
+  if (currentFlashAlpha > 0) {
     noStroke();
-    fill(PAPER[0], PAPER[1], PAPER[2], flashAlpha);
+    fill(PAPER[0], PAPER[1], PAPER[2], currentFlashAlpha);
     rect(0, 0, width, height);
+  }
+}
+
+function draw() {
+  renderFrame(flashAlpha);
+  if (flashAlpha > 0.5) {
     flashAlpha *= 0.5;
+  } else {
+    flashAlpha = 0;
   }
 }
 
@@ -529,7 +959,7 @@ function initHalftoneShader() {
   htShader = htGraphics.createShader(VERT_SRC, FRAG_SRC);
 }
 
-function renderGPUHalftone(source, srcW, srcH, flipX) {
+function renderGPUHalftone(source, srcW, srcH, flipX, zoom) {
   const g = htGraphics;
   const sc = GPU_SCALE / FINENESS;
   g.shader(htShader);
@@ -537,6 +967,7 @@ function renderGPUHalftone(source, srcW, srcH, flipX) {
   htShader.setUniform("uResolution", [g.width, g.height]);
   htShader.setUniform("uSourceSize", [srcW, srcH]);
   htShader.setUniform("uFlipX", flipX ? 1.0 : 0.0);
+  htShader.setUniform("uZoom", zoom || 1.0);
   htShader.setUniform("uSpacing", HALFTONE.spacing * sc);
   htShader.setUniform("uKSpacing", HALFTONE.kSpacing * sc);
   htShader.setUniform("uDotScale", HALFTONE.dotScale);
@@ -583,6 +1014,17 @@ function processPhotoFile(file) {
   });
 }
 
+function backToLive() {
+  if (!photoMode) return;
+  photoMode = false;
+  photoSource = null;
+  if (video && video.elt) video.elt.play();
+}
+
 function keyPressed() {
-  if (key.toLowerCase() === "s") captureImage();
+  if (key.toLowerCase() === "s") {
+    captureImage();
+  } else if (keyCode === ESCAPE) {
+    backToLive();
+  }
 }
